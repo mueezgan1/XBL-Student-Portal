@@ -1,0 +1,171 @@
+# CI/CD pipeline for XBL Student Portal (Next.js + Docker)
+#
+#  Pull request into dev/main  -> CI only (lint, type-check, test, build)
+#  Push/merge into dev         -> CI -> build image -> deploy to STAGING
+#  Push/merge into main        -> CI -> build image -> deploy to PRODUCTION
+
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+# Cancel outdated runs on the same PR; never cancel a deploy halfway
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NODE_VERSION: 24
+  NEXT_TELEMETRY_DISABLED: 1
+
+jobs:
+  # ---------------------------------------------------------------- CI
+  ci:
+    name: Lint, test & build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint --if-present
+
+      - name: Type-check
+        run: if [ -f tsconfig.json ]; then npx tsc --noEmit; else echo "No tsconfig.json, skipping"; fi
+
+      - name: Test
+        run: npm run test --if-present
+
+      - name: Build
+        run: npm run build
+
+  # ---------------------------------------------------- Docker image
+  build-image:
+    name: Build & push Docker image
+    needs: ci
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.vars.outputs.image }}
+      tag: ${{ steps.vars.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set image name and tag
+        id: vars
+        run: |
+          # GHCR requires lowercase image names
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "tag=${GITHUB_REF_NAME}-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}
+            ${{ steps.vars.outputs.image }}:${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ---------------------------------------------------------- Staging
+  deploy-staging:
+    name: Deploy to staging
+    needs: build-image
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1
+        env:
+          IMAGE: ${{ needs.build-image.outputs.image }}
+          TAG: ${{ needs.build-image.outputs.tag }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_NAME: student-portal-staging
+          APP_PORT: 3001
+          ENV_FILE: /opt/student-portal/.env.staging
+        with:
+          host: ${{ secrets.STAGING_HOST }}
+          username: ${{ secrets.STAGING_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          envs: IMAGE,TAG,GHCR_USER,GHCR_TOKEN,APP_NAME,APP_PORT,ENV_FILE
+          script: |
+            set -e
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            docker pull "$IMAGE:$TAG"
+            docker stop "$APP_NAME" 2>/dev/null || true
+            docker rm "$APP_NAME" 2>/dev/null || true
+            docker run -d --name "$APP_NAME" --restart unless-stopped \
+              -p "$APP_PORT:3000" --env-file "$ENV_FILE" "$IMAGE:$TAG"
+            docker logout ghcr.io
+            sleep 5
+            docker ps --filter "name=^${APP_NAME}$" --filter status=running | grep -q "$APP_NAME" \
+              || { echo "Container failed to start"; docker logs "$APP_NAME"; exit 1; }
+            docker image prune -f
+            echo "Deployed $IMAGE:$TAG to staging"
+
+  # ------------------------------------------------------- Production
+  deploy-production:
+    name: Deploy to production
+    needs: build-image
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1
+        env:
+          IMAGE: ${{ needs.build-image.outputs.image }}
+          TAG: ${{ needs.build-image.outputs.tag }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_NAME: student-portal
+          APP_PORT: 3000
+          ENV_FILE: /opt/student-portal/.env.production
+        with:
+          host: ${{ secrets.PROD_HOST }}
+          username: ${{ secrets.PROD_USER }}
+          key: ${{ secrets.PROD_SSH_KEY }}
+          envs: IMAGE,TAG,GHCR_USER,GHCR_TOKEN,APP_NAME,APP_PORT,ENV_FILE
+          script: |
+            set -e
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            docker pull "$IMAGE:$TAG"
+            docker stop "$APP_NAME" 2>/dev/null || true
+            docker rm "$APP_NAME" 2>/dev/null || true
+            docker run -d --name "$APP_NAME" --restart unless-stopped \
+              -p "$APP_PORT:3000" --env-file "$ENV_FILE" "$IMAGE:$TAG"
+            docker logout ghcr.io
+            sleep 5
+            docker ps --filter "name=^${APP_NAME}$" --filter status=running | grep -q "$APP_NAME" \
+              || { echo "Container failed to start"; docker logs "$APP_NAME"; exit 1; }
+            docker image prune -f
+            echo "Deployed $IMAGE:$TAG to production"
